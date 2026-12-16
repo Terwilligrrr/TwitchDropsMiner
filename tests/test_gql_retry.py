@@ -40,6 +40,7 @@ def _import_twitch_module() -> None:
 
 _import_twitch_module()
 import webui.patches_gql_retry as gql_retry  # importing it patches Twitch.gql_request
+from constants import GQL_QUERIES
 from exceptions import ExitRequest, GQLException, MinerException
 from twitch import Twitch
 
@@ -154,6 +155,23 @@ def test_bad_gateway_with_lasting_error_raises_at_once(monkeypatch, sleeps):
     with pytest.raises(GQLException):
         _request()
     assert sleeps == []
+
+
+@pytest.mark.parametrize("name", ["CurrentDrop", "ClaimDrop", "AvailableDrops"])
+def test_bad_gateway_raises_at_once_where_the_caller_handles_it(monkeypatch, sleeps, name):
+    """Waiting here would stop the watch loop from earning minutes."""
+    calls = _fake_original(monkeypatch, [GQLException([BAD_GATEWAY])])
+    with pytest.raises(GQLException):
+        _request(GQL_QUERIES[name])
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_bad_gateway_is_waited_out_for_a_batch_of_handled_queries(monkeypatch, sleeps):
+    """bulk_check_online sends AvailableDrops in batches and does not catch the error."""
+    _fake_original(monkeypatch, [GQLException([BAD_GATEWAY]), [{"data": 1}]])
+    assert _request([GQL_QUERIES["AvailableDrops"]]) == [{"data": 1}]
+    assert sleeps == [10]
 
 
 def _fake_fetch(monkeypatch, outcomes: list):
