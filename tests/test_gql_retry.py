@@ -40,10 +40,12 @@ def _import_twitch_module() -> None:
 
 _import_twitch_module()
 import webui.patches_gql_retry as gql_retry  # importing it patches Twitch.gql_request
-from exceptions import GQLException
+from constants import GQL_QUERIES
+from exceptions import ExitRequest, GQLException, MinerException
 from twitch import Twitch
 
 SERVICE_ERROR = {"message": "service error", "path": ["channel", "viewerDropCampaigns"]}
+BAD_GATEWAY = {"message": "502: Bad Gateway"}
 OTHER_ERROR = {"message": "PersistedQueryNotFound", "path": ["channel"]}
 
 
@@ -118,3 +120,113 @@ def test_string_message_raises_at_once(monkeypatch, sleeps):
         _request()
     assert len(calls) == 1
     assert sleeps == []
+
+
+def test_bad_gateway_is_waited_out(monkeypatch, sleeps, caplog):
+    """Production, 2026-12-16: Twitch answered 502 for over 14 minutes."""
+    error = GQLException([BAD_GATEWAY, BAD_GATEWAY])
+    calls = _fake_original(monkeypatch, [error] * 8 + [{"data": 1}])
+    with caplog.at_level(logging.WARNING, logger="TwitchDrops"):
+        assert _request() == {"data": 1}
+    assert len(calls) == 9
+    assert sum(sleeps) > 14 * 60
+    assert "502: Bad Gateway" in caplog.text
+
+
+def test_bad_gateway_with_service_error_is_waited_out(monkeypatch, sleeps):
+    calls = _fake_original(
+        monkeypatch, [GQLException([SERVICE_ERROR, BAD_GATEWAY])] * 6 + [{"data": 1}]
+    )
+    assert _request() == {"data": 1}
+    assert len(calls) == 7
+
+
+def test_bad_gateway_that_never_ends_raises(monkeypatch, sleeps):
+    error = GQLException([BAD_GATEWAY])
+    _fake_original(monkeypatch, [error])
+    with pytest.raises(GQLException) as excinfo:
+        _request()
+    assert excinfo.value is error
+    assert 50 * 60 < sum(sleeps) < 70 * 60
+
+
+def test_bad_gateway_with_lasting_error_raises_at_once(monkeypatch, sleeps):
+    _fake_original(monkeypatch, [GQLException([BAD_GATEWAY, OTHER_ERROR])])
+    with pytest.raises(GQLException):
+        _request()
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("name", ["CurrentDrop", "ClaimDrop", "AvailableDrops"])
+def test_bad_gateway_raises_at_once_where_the_caller_handles_it(monkeypatch, sleeps, name):
+    """Waiting here would stop the watch loop from earning minutes."""
+    calls = _fake_original(monkeypatch, [GQLException([BAD_GATEWAY])])
+    with pytest.raises(GQLException):
+        _request(GQL_QUERIES[name])
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_bad_gateway_is_waited_out_for_a_batch_of_handled_queries(monkeypatch, sleeps):
+    """bulk_check_online sends AvailableDrops in batches and does not catch the error."""
+    _fake_original(monkeypatch, [GQLException([BAD_GATEWAY]), [{"data": 1}]])
+    assert _request([GQL_QUERIES["AvailableDrops"]]) == [{"data": 1}]
+    assert sleeps == [10]
+
+
+def _fake_fetch(monkeypatch, outcomes: list):
+    calls: list = []
+
+    async def original(self):
+        calls.append(self)
+        outcome = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+        if outcome is not None:
+            raise outcome
+
+    monkeypatch.setattr(gql_retry, "_original_fetch_inventory", original)
+    return calls
+
+
+def _fetch():
+    return asyncio.run(gql_retry._fetch_inventory(SimpleNamespace()))
+
+
+@pytest.mark.parametrize("error", [
+    MinerException("Inconsistent merge data"),  # production, 2026-12-16
+    TypeError("'NoneType' object is not subscriptable"),
+])
+def test_half_empty_inventory_is_fetched_again(monkeypatch, sleeps, caplog, error):
+    calls = _fake_fetch(monkeypatch, [error, error, None])
+    with caplog.at_level(logging.WARNING, logger="TwitchDrops"):
+        _fetch()
+    assert len(calls) == 3
+    assert sleeps == [10, 30]
+    assert "incomplete inventory" in caplog.text
+
+
+@pytest.mark.parametrize("error", [
+    ExitRequest(),
+    MinerException("something else"),
+    GQLException([BAD_GATEWAY]),  # already waited out by gql_request
+    TypeError("unsupported operand"),
+])
+def test_other_inventory_errors_raise_at_once(monkeypatch, sleeps, error):
+    calls = _fake_fetch(monkeypatch, [error])
+    with pytest.raises(type(error)):
+        _fetch()
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_half_empty_inventory_that_never_ends_raises(monkeypatch, sleeps):
+    _fake_fetch(monkeypatch, [MinerException("Inconsistent merge data")])
+    with pytest.raises(MinerException):
+        _fetch()
+    assert 50 * 60 < sum(sleeps) < 70 * 60
+
+
+def test_real_merge_mismatch_matches_the_retried_error():
+    """The core's own error text is what the retry looks for."""
+    with pytest.raises(MinerException) as excinfo:
+        Twitch._merge_data(SimpleNamespace(), {"game": {"id": "1"}}, {"game": None})
+    assert gql_retry._is_half_empty_answer(excinfo.value)
