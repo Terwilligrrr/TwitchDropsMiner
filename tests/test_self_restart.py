@@ -51,8 +51,8 @@ def _client():
     async def coro_unless_closed(coro):
         return await coro
 
-    gui = SimpleNamespace(print=lines.append, coro_unless_closed=coro_unless_closed)
-    return SimpleNamespace(gui=gui, lines=lines)
+    gui = SimpleNamespace(print=lines.append, coro_unless_closed=coro_unless_closed, close_requested=False)
+    return SimpleNamespace(gui=gui, lines=lines, _state=None)
 
 
 def _run(monkeypatch, client, error):
@@ -113,8 +113,26 @@ def test_closing_during_the_wait_closes_the_app(monkeypatch, clock):
         _run(monkeypatch, client, KeyError("settings"))
 
 
-def test_a_normal_end_is_left_alone(monkeypatch, clock):
-    assert _run(monkeypatch, _client(), None) is None
+def test_an_asked_for_close_is_left_alone(monkeypatch, clock):
+    client = _client()
+    client.gui.close_requested = True
+    assert _run(monkeypatch, client, None) is None
+    assert client.lines == []
+
+
+def test_a_dead_background_task_reloads_too(monkeypatch, clock):
+    """The watch loop's death only sets State.EXIT, so _run returns as if closed (2026-11-25)."""
+    from twitch import State
+
+    client = _client()
+    client._state = State.EXIT
+    for _ in range(psr.MAX_RESTARTS):
+        with pytest.raises(ReloadRequest):
+            _run(monkeypatch, client, None)
+        assert client._state is not State.EXIT
+    client._state = State.EXIT
+    assert _run(monkeypatch, client, None) is None
+    assert client._state is State.EXIT
 
 
 def test_patch_is_installed_on_twitch_and_loaded_by_webui():
